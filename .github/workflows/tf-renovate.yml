@@ -49,6 +49,14 @@ env:
   # Allow calling Gradle wrapper (required since Renovate 43)
   # https://docs.renovatebot.com/self-hosted-configuration/#allowedunsafeexecutions
   RENOVATE_ALLOWED_UNSAFE_EXECUTIONS: '["gradleWrapper"]'
+  # https://docs.renovatebot.com/self-hosted-configuration/#githubcomtoken
+  # Required for fetching changelogs/release notes from github.com: Renovate
+  # authenticates as a GitHub App, whose installation token cannot read repos
+  # outside the org (e.g. third-party deps), so those requests would otherwise
+  # be unauthenticated and hit GitHub's 60 req/h anonymous rate limit. Applies
+  # to all repos (public and private), hence outside the `if private` block.
+  # (RENOVATE_GITHUB_COM_TOKEN is the supported spelling; GITHUB_COM_TOKEN is deprecated.)
+  RENOVATE_GITHUB_COM_TOKEN: ${{ secrets.GH_PAT_READ_WETRANSFORM }}
   # Renovate Automerge
   # RENOVATE_AUTOMERGE_TYPE: "branch"
   # RENOVATE_AUTOMERGE: "true"
@@ -57,14 +65,15 @@ permissions: read-all
 
 jobs:
   renovate:
+    timeout-minutes: 40
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: app-token
         with:
           # see https://github.com/renovatebot/renovate/blob/47c8501c412c2f53f61ca292a5039f5939c32c5d/lib/modules/platform/github/readme.md?plain=1#L28
@@ -72,6 +81,6 @@ jobs:
           private-key: "${{ secrets.WE_RENOVATE_GITHUB_PRIVATE_KEY }}"
 
       - name: 💡 Self-hosted Renovate
-        uses: renovatebot/github-action@7b4b65bf31e07d4e3e51708d07700fb41bc03166 # v46.1.3
+        uses: renovatebot/github-action@e09d604f8f803bb527bd8321ed5be06c460b8682 # v46.2.2
         with:
           token: "${{ steps.app-token.outputs.token }}"

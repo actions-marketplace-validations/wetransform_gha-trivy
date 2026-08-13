@@ -25,7 +25,7 @@ inputs:
     required: false
     default: "false" # Note: Action inputs are always of type string
   fail-for:
-    description: Issue types for fail for if they are present (added to JUnit report)
+    description: Severities to fail the workflow for if present (added to JUnit report). Falls back to a .trivy-fail-for file; if neither is set the action only reports and never fails
     default: "" # e.g. CRITICAL,HIGH
   report-retention-days:
     description: Number of days to retain the HTML report
@@ -39,6 +39,15 @@ inputs:
   create-summary:
     description: If a summary should be created
     default: "true"
+  create-pr-comment:
+    description: If a sticky PR comment with the vulnerability summary should be created/updated (only on pull_request events; requires pull-requests:write)
+    default: "true" # Note: Action inputs are always of type string
+  grype-enabled:
+    description: If the SBOM should additionally be scanned with grype for risk-based reporting
+    default: "true" # Note: Action inputs are always of type string
+  grype-risk-threshold:
+    description: "Risk threshold on grype's RISK scale (0-100) for the summary count; falls back to a .grype-risk-threshold file, then 40"
+    default: ""
 runs:
   using: "composite"
   steps:
@@ -92,10 +101,29 @@ runs:
             esac
             echo "FAIL_FOR_EFFECTIVE=$FAIL_FOR" >> $GITHUB_ENV
           else
-            # Default to CRITICAL (original behavior)
-            echo "FAIL_FOR_EFFECTIVE=CRITICAL" >> $GITHUB_ENV
+            # Default: report-only mode, the workflow is not failed for vulnerabilities
+            echo "FAIL_FOR_EFFECTIVE=" >> $GITHUB_ENV
           fi
         fi
+
+    # Determine effective grype risk threshold (input, else file, else default 40)
+    - name: Determine grype risk threshold
+      if: "${{ inputs.grype-enabled == 'true' }}"
+      continue-on-error: true
+      shell: bash
+      run: |
+        if [ "${{ inputs.grype-risk-threshold }}" != "" ]; then
+          THRESHOLD="${{ inputs.grype-risk-threshold }}"
+        elif [ -f ".grype-risk-threshold" ]; then
+          THRESHOLD=$(cat .grype-risk-threshold | tr -d '\n' | xargs)
+        else
+          THRESHOLD=40
+        fi
+        if ! echo "$THRESHOLD" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+          echo "::warning::Invalid grype risk threshold: '$THRESHOLD' (expected a number 0-100); falling back to 40" >&2
+          THRESHOLD=40
+        fi
+        echo "GRYPE_RISK_THRESHOLD=$THRESHOLD" >> $GITHUB_ENV
 
     - name: Determine valid report slug and file name
       shell: bash
@@ -114,7 +142,7 @@ runs:
       uses: jaxxstorm/action-install-gh-release@cd6b2b78ad38bdd294341cda064ec0692b06215b # v1.14.0
       with:
         repo: CycloneDX/cyclonedx-cli
-        tag: v0.30.0 # optional, otherwise use latest
+        tag: v0.33.1 # optional, otherwise use latest
 
         # extension-matching: disable # disable extension matching because artifacts are binaries
 
@@ -136,7 +164,7 @@ runs:
 
     - name: Check Docker image user
       uses: wetransform/gha-docker-nonroot@0809574ec961694bfc203d12ec9c4c94bd2d46e8 # v1.0.3
-      if: "${{ inputs.check-image-user == 'true' && inputs.image-ref != '' && (inputs.junit-test-output != '' || inputs.create-test-report) }}"
+      if: "${{ inputs.check-image-user == 'true' && inputs.image-ref != '' && (inputs.junit-test-output != '' || inputs.create-test-report == 'true') }}"
       with:
         image-ref: ${{ inputs.image-ref }}
         fail-for-root: false # rather use JUnit report
@@ -149,10 +177,10 @@ runs:
     #
 
     - name: Install Trivy
-      uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.5
+      uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
       with:
         # renovate: datasource=github-releases depName=aquasecurity/trivy
-        version: v0.69.3
+        version: v0.72.0
         cache: true
 
     - name: Copy Trivy contrib templates
@@ -178,7 +206,7 @@ runs:
 
     - name: Restore trivy cache
       id: cache-trivy-restore
-      uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .trivy
         key: ${{ runner.os }}-trivy-${{ github.job }}-${{ github.run_id }}
@@ -189,7 +217,7 @@ runs:
       # Approach based on https://github.com/aquasecurity/trivy-action/issues/173#issuecomment-1497774518
     - name: Create SBOM
       if: "${{ inputs.scan-ref == '' }}"
-      uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: "${{ inputs.image-ref }}"
         scan-type: "${{ inputs.image-ref != '' && 'image' || 'fs' }}"
@@ -211,8 +239,9 @@ runs:
       run: |
         cyclonedx-cli convert --input-file ${{ env.REPORT_SLUG }}-sbom.json --output-file ${{ env.REPORT_SLUG }}-sbom.csv --output-format csv
     - name: Upload SBOM
+      id: upload-sbom
       if: "${{ inputs.scan-ref == '' || inputs.upload-scan-ref == 'true' }}"
-      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: SBOM (CycloneDX) [${{ env.REPORT_SLUG }}]
         path: |
@@ -222,8 +251,8 @@ runs:
 
       # https://github.com/aquasecurity/trivy-action
     - name: Scan for critical vulnerabilities (create JUnit report)
-      uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-      if: "${{ inputs.junit-test-output != '' || inputs.create-test-report }}"
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      if: "${{ env.FAIL_FOR_EFFECTIVE != '' && (inputs.junit-test-output != '' || inputs.create-test-report == 'true') }}"
       with:
         scan-ref: "${{ env.REPORT_SLUG }}-sbom.json"
         scan-type: sbom
@@ -239,8 +268,24 @@ runs:
         trivyignores: ${{ env.TRIVY_IGNORES_PATH }}
         skip-setup-trivy: true
 
+    # In report-only mode, still provide a JUnit file for callers that consume
+    # it outside the action. A single passing test is used instead of an empty
+    # suite because some JUnit consumers treat "no tests found" as an error.
+    - name: Create placeholder JUnit report (report-only mode)
+      if: "${{ env.FAIL_FOR_EFFECTIVE == '' && inputs.junit-test-output != '' }}"
+      shell: bash
+      run: |
+        cat > "${{ inputs.junit-test-output }}" <<'EOF'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <testsuites name="trivy" tests="1" failures="0" errors="0">
+          <testsuite name="trivy" tests="1" failures="0" errors="0">
+            <testcase classname="trivy" name="no fail-for severity configured (report-only mode)"/>
+          </testsuite>
+        </testsuites>
+        EOF
+
     - name: Create vulnerability report as HTML
-      uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       env:
         # workaround for trivy action not setting env variables if they use the default value
         # we need to set the environment manually to the defaults to override previous settings
@@ -258,7 +303,8 @@ runs:
         trivyignores: ${{ env.TRIVY_IGNORES_PATH }}
         skip-setup-trivy: true
     - name: Upload vulnerability report
-      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      id: upload-report
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       if: always()
       with:
         name: Vulnerability report (HTML) [${{ env.REPORT_SLUG }}]
@@ -266,13 +312,13 @@ runs:
         retention-days: ${{ inputs.report-retention-days }}
 
     - name: Copy vulnerability summary template
-      if: ${{ inputs.create-summary == 'true' }}
+      if: ${{ inputs.create-summary == 'true' || inputs.create-pr-comment == 'true' }}
       shell: bash
       run: |
         cp ${GITHUB_ACTION_PATH}/summary.tpl ./trivy-summary.tpl
     - name: Create summary on vulnerabilities
-      if: ${{ inputs.create-summary == 'true' }}
-      uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+      if: ${{ inputs.create-summary == 'true' || inputs.create-pr-comment == 'true' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       env:
         # workaround for trivy action not setting env variables if they use the default value
         # we need to set the environment manually to the defaults to override previous settings
@@ -296,6 +342,170 @@ runs:
         echo "### Vulnerability summary (${{ inputs.image-ref != '' && inputs.image-ref || 'fs' }})" >> $GITHUB_STEP_SUMMARY
         cat trivy.md >> $GITHUB_STEP_SUMMARY
 
+    #
+    # Grype risk-based scan (reporting only; never fails the build)
+    #
+
+    # Grype cannot reliably determine the OS distro from Trivy's CycloneDX SBOM,
+    # so scanning that SBOM misses all OS-package vulnerabilities. A Syft SBOM
+    # carries the distro in grype's native format, restoring OS + language
+    # matching. Syft handles both images and the filesystem. Only generated when
+    # we create the SBOM ourselves (no external scan-ref is supplied).
+    - name: Generate Syft SBOM from image (for grype)
+      if: "${{ inputs.grype-enabled == 'true' && inputs.scan-ref == '' && inputs.image-ref != '' }}"
+      continue-on-error: true
+      uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+      with:
+        image: "${{ inputs.image-ref }}"
+        # renovate: datasource=github-releases depName=anchore/syft
+        syft-version: v1.51.0
+        format: syft-json
+        output-file: "${{ env.REPORT_SLUG }}-syft.json"
+        upload-artifact: false
+
+    - name: Generate Syft SBOM from filesystem (for grype)
+      if: "${{ inputs.grype-enabled == 'true' && inputs.scan-ref == '' && inputs.image-ref == '' }}"
+      continue-on-error: true
+      uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+      with:
+        path: "."
+        # renovate: datasource=github-releases depName=anchore/syft
+        syft-version: v1.51.0
+        format: syft-json
+        output-file: "${{ env.REPORT_SLUG }}-syft.json"
+        upload-artifact: false
+
+    - name: Scan SBOM with grype
+      id: grype-scan
+      if: "${{ inputs.grype-enabled == 'true' }}"
+      continue-on-error: true
+      uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+      with:
+        # Use the Syft SBOM we just generated; fall back to an externally
+        # supplied SBOM (scan-ref) when one was provided.
+        sbom: "${{ inputs.scan-ref != '' && format('{0}-sbom.json', env.REPORT_SLUG) || format('{0}-syft.json', env.REPORT_SLUG) }}"
+        # renovate: datasource=github-releases depName=anchore/grype
+        grype-version: v0.117.0
+        output-format: json
+        output-file: "${{ env.REPORT_SLUG }}-grype.json"
+        fail-build: false
+        cache-db: true
+
+    - name: Create grype summary
+      if: "${{ inputs.grype-enabled == 'true' }}"
+      continue-on-error: true
+      shell: bash
+      run: |
+        node "${GITHUB_ACTION_PATH}/scripts/grype-summary.cjs" \
+          "${{ env.REPORT_SLUG }}-grype.json" \
+          "${{ env.REPORT_SLUG }}-grype.txt"
+
+    - name: Upload grype report
+      id: upload-grype
+      if: "${{ inputs.grype-enabled == 'true' }}"
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: Grype report (JSON) [${{ env.REPORT_SLUG }}]
+        path: |
+          ${{ env.REPORT_SLUG }}-grype.json
+          ${{ env.REPORT_SLUG }}-grype.txt
+          ${{ env.REPORT_SLUG }}-syft.json
+        retention-days: ${{ inputs.report-retention-days }}
+
+    - name: Add grype summary to job summary
+      if: "${{ inputs.grype-enabled == 'true' && inputs.create-summary == 'true' }}"
+      shell: bash
+      run: |
+        if [ -f grype.md ]; then
+          echo "### Grype risk summary (${{ inputs.image-ref != '' && inputs.image-ref || 'fs' }})" >> $GITHUB_STEP_SUMMARY
+          cat grype.md >> $GITHUB_STEP_SUMMARY
+        fi
+
+    - name: Post/update PR comment
+      if: ${{ always() && inputs.create-pr-comment == 'true' && github.event_name == 'pull_request' }}
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        REPORT_URL: ${{ steps.upload-report.outputs.artifact-url }}
+        SBOM_URL: ${{ steps.upload-sbom.outputs.artifact-url }}
+        GRYPE_URL: ${{ steps.upload-grype.outputs.artifact-url }}
+        IMAGE_LABEL: ${{ inputs.image-ref != '' && inputs.image-ref || 'fs' }}
+        REPORT_SLUG: ${{ env.REPORT_SLUG }}
+      with:
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+
+          try {
+            const { parseMeta, buildBody } = require(path.join(process.env.GITHUB_ACTION_PATH, 'scripts', 'pr-comment.cjs'));
+            if (!fs.existsSync('trivy.md')) {
+              core.warning('trivy.md not found; skipping PR comment.');
+              return;
+            }
+            const summary = fs.readFileSync('trivy.md', 'utf8');
+            const parsed = parseMeta(summary);
+            if (!parsed || !parsed.counts) {
+              core.warning('No counts marker found in trivy.md; skipping PR comment.');
+              return;
+            }
+
+            const slug = process.env.REPORT_SLUG;
+            const marker = `<!-- gha-trivy:${slug} -->`;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const links = { run: runUrl };
+            if (process.env.REPORT_URL) links.report = process.env.REPORT_URL;
+            if (process.env.SBOM_URL) links.sbom = process.env.SBOM_URL;
+            if (process.env.GRYPE_URL) links.grype = process.env.GRYPE_URL;
+
+            let grype;
+            try {
+              if (fs.existsSync("grype-meta.json")) {
+                grype = JSON.parse(fs.readFileSync("grype-meta.json", "utf8"));
+              }
+            } catch (e) {
+              core.warning(`Could not read grype-meta.json: ${e.message}`);
+            }
+
+            const issueNumber = context.issue.number;
+
+            const existing = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            const mine = existing.find((c) => c.body && c.body.includes(marker));
+
+            const body = buildBody({
+              slug,
+              image: process.env.IMAGE_LABEL,
+              run: { number: context.runNumber, url: runUrl },
+              time: new Date().toISOString(),
+              counts: parsed.counts,
+              links,
+              grype,
+              existingBody: mine ? mine.body : undefined,
+            });
+
+            if (mine) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: mine.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                body,
+              });
+            }
+          } catch (err) {
+            core.warning(`Could not post PR comment (grant 'pull-requests: write' if this is a permissions issue): ${err.message}`);
+          }
+
       # Save trivy cache
     - name: Fix .trivy permissions
       shell: bash
@@ -304,7 +514,7 @@ runs:
       continue-on-error: true # ignore error (e.g. if cached was already saved in same workflow run)
       if: always() # always save
       id: cache-trivy-save
-      uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .trivy
         key: ${{ steps.cache-trivy-restore.outputs.cache-primary-key }}
@@ -315,8 +525,8 @@ runs:
 
     # https://github.com/marketplace/actions/junit-report-action
     - name: Publish Test Report
-      uses: mikepenz/action-junit-report@49b2ca06f62aa7ef83ae6769a2179271e160d8e4 # v6.3.1
-      if: ${{ always() && inputs.create-test-report == 'true' }} # always run even if the previous step fails
+      uses: mikepenz/action-junit-report@d9f48fc87bc235f7e214acf696ca5abc0a986f16 # v6.4.2
+      if: ${{ always() && env.FAIL_FOR_EFFECTIVE != '' && inputs.create-test-report == 'true' }} # always run even if the previous step fails
       with:
         report_paths: "${{ inputs.junit-test-output != '' && inputs.junit-test-output || 'trivy.xml' }}*"
 

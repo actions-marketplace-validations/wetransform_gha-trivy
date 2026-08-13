@@ -18,11 +18,12 @@ env:
   SEMANTIC_RELEASE_GIT_VERSION: 10.0.1
 
   # renovate: datasource=npm depName=conventional-changelog-conventionalcommits
-  CONVENTIONAL_CHANGELOG_CONVENTIONALCOMMITS_VERSION: 9.3.0
+  CONVENTIONAL_CHANGELOG_CONVENTIONALCOMMITS_VERSION: 9.3.1
 
 jobs:
   release:
     name: Release
+    timeout-minutes: 80
     runs-on: ubuntu-latest
 
     outputs:
@@ -31,14 +32,14 @@ jobs:
 
     steps:
       - name: Determine app token for release
-        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: app-token
         with:
           app-id: ${{ secrets.WE_RELEASE_GITHUB_APP_ID }}
           private-key: ${{ secrets.WE_RELEASE_GITHUB_PRIVATE_KEY }}
 
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.app-token.outputs.token }}
           # Note: special permissions for push to protected branch required
@@ -79,7 +80,7 @@ jobs:
           EOF
 
       - name: Install NodeJs
-        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24 # semantic-release 25 requires NodeJs 22 or 24
 
@@ -99,7 +100,7 @@ jobs:
           RUNNER_DEBUG: 1
         with:
           # dry_run: true
-          semantic_version: 25.0.3
+          semantic_version: 25.0.9
 
           extra_plugins:
             "@semantic-release/changelog@\

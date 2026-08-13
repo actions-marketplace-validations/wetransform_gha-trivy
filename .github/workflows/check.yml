@@ -7,11 +7,27 @@ on:
     branches: [master]
 
 jobs:
-  check:
+  unit-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up mise
+        uses: jdx/mise-action@7e36c90d9ab29c415a2384db3006f3ec8a8cc654 # v4.2.4
+
+      - name: Run unit tests
+        run: mise run test
+
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create dummy file to scan
         run: |
@@ -28,3 +44,38 @@ jobs:
           image-ref: test-gha-trivy:latest
           create-test-report: "true"
           create-summary: "true"
+
+  # Exercises the reporting behaviour (trivy summary + grype risk section)
+  # against an image that actually has vulnerabilities. It deliberately does
+  # NOT enable create-test-report, so the JUnit gate never runs and the job
+  # cannot fail on findings — grype is reporting-only anyway (fail-build: false).
+  check-vulnerable:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create vulnerable Dockerfile
+        run: |
+          # Old EOL Alpine release: its packages (and curl's dependencies)
+          # carry known CVEs, so trivy and grype reliably report findings.
+          echo 'FROM alpine:3.10' > Dockerfile
+          echo 'RUN apk add --no-cache curl' >> Dockerfile
+
+      - name: Build vulnerable test image
+        run: |
+          docker build -t test-gha-trivy-vuln:latest .
+
+      - name: Run gha-trivy action (reporting only, must not fail)
+        uses: ./
+        with:
+          image-ref: test-gha-trivy-vuln:latest
+          # create-test-report is intentionally left at its default ("false"):
+          # no JUnit gate, so vulnerabilities are reported but never fail the job.
+          create-summary: "true"
+          # Low threshold so grype's "at/above risk threshold" count is
+          # exercised with a positive number on a vulnerable image.
+          grype-risk-threshold: "1"

@@ -204,13 +204,32 @@ runs:
         cp "$SRC_DIR/junit.tpl" ./trivy-junit.tpl
         cp "$SRC_DIR/html.tpl" ./trivy-html.tpl
 
+      # The cache holds the Trivy databases (~1 GB), which are refreshed upstream several times a day.
+      # Key it by day, so that at most one cache per day and branch scope is saved, instead of one per run
+      # (per-run caches are never reused and quickly exhaust the repository's cache quota, evicting other caches).
+    - name: Determine trivy cache key
+      id: cache-trivy-key
+      shell: bash
+      run: |
+        echo "date=$(date -u +%Y-%m-%d)" >> $GITHUB_OUTPUT
+        # If the action already ran in this job, the databases are still on disk.
+        # Restoring (and saving) the cache again would only cost time and ~1 GB of temporary disk space.
+        if [ -f ".trivy/db/metadata.json" ]; then
+          echo "present=true" >> $GITHUB_OUTPUT
+        else
+          echo "present=false" >> $GITHUB_OUTPUT
+        fi
+        echo "Disk usage before scan:"
+        df -h . || true
     - name: Restore trivy cache
       id: cache-trivy-restore
+      if: steps.cache-trivy-key.outputs.present != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .trivy
-        key: ${{ runner.os }}-trivy-${{ github.job }}-${{ github.run_id }}
+        key: ${{ runner.os }}-trivy-db-${{ steps.cache-trivy-key.outputs.date }}
         restore-keys: |
+          ${{ runner.os }}-trivy-db-
           ${{ runner.os }}-trivy-
 
       # https://github.com/aquasecurity/trivy-action
@@ -241,7 +260,7 @@ runs:
     - name: Upload SBOM
       id: upload-sbom
       if: "${{ inputs.scan-ref == '' || inputs.upload-scan-ref == 'true' }}"
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: SBOM (CycloneDX) [${{ env.REPORT_SLUG }}]
         path: |
@@ -304,7 +323,7 @@ runs:
         skip-setup-trivy: true
     - name: Upload vulnerability report
       id: upload-report
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: always()
       with:
         name: Vulnerability report (HTML) [${{ env.REPORT_SLUG }}]
@@ -354,11 +373,11 @@ runs:
     - name: Generate Syft SBOM from image (for grype)
       if: "${{ inputs.grype-enabled == 'true' && inputs.scan-ref == '' && inputs.image-ref != '' }}"
       continue-on-error: true
-      uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+      uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
       with:
         image: "${{ inputs.image-ref }}"
         # renovate: datasource=github-releases depName=anchore/syft
-        syft-version: v1.51.1
+        syft-version: v1.57.2
         format: syft-json
         output-file: "${{ env.REPORT_SLUG }}-syft.json"
         upload-artifact: false
@@ -366,14 +385,53 @@ runs:
     - name: Generate Syft SBOM from filesystem (for grype)
       if: "${{ inputs.grype-enabled == 'true' && inputs.scan-ref == '' && inputs.image-ref == '' }}"
       continue-on-error: true
-      uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+      uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
       with:
         path: "."
         # renovate: datasource=github-releases depName=anchore/syft
-        syft-version: v1.51.1
+        syft-version: v1.57.2
         format: syft-json
         output-file: "${{ env.REPORT_SLUG }}-syft.json"
         upload-artifact: false
+
+    # Cache the grype DB ourselves instead of using the scan action's `cache-db`: that uses a
+    # fixed cache key per grype version which is never overwritten, so the cached DB is outdated
+    # after 5 days - it is still restored (~2 GB), but grype then downloads a fresh one anyway.
+    # Instead the cache is keyed by the build of the latest published DB, so a cache hit is
+    # always the current DB and nothing needs to be downloaded.
+    - name: Determine grype DB cache key
+      id: cache-grype-key
+      if: "${{ inputs.grype-enabled == 'true' }}"
+      continue-on-error: true
+      shell: bash
+      env:
+        # listing for the DB schema used by the grype version below
+        GRYPE_DB_LATEST_URL: https://grype.anchore.io/databases/v6/latest.json
+      run: |
+        # If the action already ran in this job, the DB is still on disk
+        if compgen -G "$HOME/.cache/grype/db/*/vulnerability.db" > /dev/null; then
+          echo "DB already present, skipping cache"
+          exit 0
+        fi
+        # Without a key (listing not reachable or not as expected) the cache is skipped and grype downloads the DB.
+        # The build time comes first in the key, so that the keys sort by age.
+        BUILD=$(curl -fsSL --retry 2 --max-time 30 "$GRYPE_DB_LATEST_URL" \
+          | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const j=JSON.parse(d);if(typeof j.built==="string"&&j.built&&typeof j.schemaVersion==="string"&&j.schemaVersion)process.stdout.write(`${j.built}-${j.schemaVersion}`.replace(/[^A-Za-z0-9_.-]/g,"-"))}catch(e){}})' \
+          || true)
+        if [ -n "$BUILD" ]; then
+          echo "key=${{ runner.os }}-grype-db-$BUILD" >> $GITHUB_OUTPUT
+        else
+          echo "::notice::Could not determine the latest grype DB build, not using the grype DB cache"
+        fi
+    - name: Restore grype DB cache
+      id: cache-grype-restore
+      if: "${{ inputs.grype-enabled == 'true' && steps.cache-grype-key.outputs.key != '' }}"
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/grype/db
+        # no restore-keys: an older DB would be replaced by grype right away
+        key: ${{ steps.cache-grype-key.outputs.key }}
 
     - name: Scan SBOM with grype
       id: grype-scan
@@ -385,11 +443,29 @@ runs:
         # supplied SBOM (scan-ref) when one was provided.
         sbom: "${{ inputs.scan-ref != '' && format('{0}-sbom.json', env.REPORT_SLUG) || format('{0}-syft.json', env.REPORT_SLUG) }}"
         # renovate: datasource=github-releases depName=anchore/grype
-        grype-version: v0.118.0
+        grype-version: v0.122.1
         output-format: json
         output-file: "${{ env.REPORT_SLUG }}-grype.json"
         fail-build: false
-        cache-db: true
+        # cache is handled by the steps around this one
+        cache-db: false
+
+    - name: Save grype DB cache
+      if: "${{ inputs.grype-enabled == 'true' && steps.cache-grype-key.outputs.key != '' && steps.cache-grype-restore.outputs.cache-hit != 'true' }}"
+      continue-on-error: true # ignore error (e.g. if cache was already saved by a parallel job)
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/grype/db
+        key: ${{ steps.cache-grype-key.outputs.key }}
+    # Only the cache of the latest DB is ever restored, so remove all others (in all refs)
+    - name: Delete outdated grype DB caches
+      if: "${{ inputs.grype-enabled == 'true' && steps.cache-grype-key.outputs.key != '' }}"
+      continue-on-error: true # cleaning up is optional
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        bash "${GITHUB_ACTION_PATH}/scripts/evict-stale-caches.sh" "${{ runner.os }}-grype-db-" "${{ steps.cache-grype-key.outputs.key }}" --any-ref
 
     - name: Create grype summary
       if: "${{ inputs.grype-enabled == 'true' }}"
@@ -404,7 +480,7 @@ runs:
       id: upload-grype
       if: "${{ inputs.grype-enabled == 'true' }}"
       continue-on-error: true
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: Grype report (JSON) [${{ env.REPORT_SLUG }}]
         path: |
@@ -510,14 +586,31 @@ runs:
     - name: Fix .trivy permissions
       shell: bash
       run: sudo chown -R $(stat . -c %u:%g) .trivy
+    - name: Report disk usage
+      if: always()
+      shell: bash
+      run: |
+        echo "Disk usage after scan:"
+        df -h . || true
     - name: Save trivy cache
-      continue-on-error: true # ignore error (e.g. if cached was already saved in same workflow run)
-      if: always() # always save
+      continue-on-error: true # ignore error (e.g. if cache was already saved by a parallel job)
+      # always save, unless today's cache was already restored or the cache was handled by a previous run of this action in the same job
+      if: always() && steps.cache-trivy-key.outputs.present != 'true' && steps.cache-trivy-restore.outputs.cache-hit != 'true'
       id: cache-trivy-save
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .trivy
         key: ${{ steps.cache-trivy-restore.outputs.cache-primary-key }}
+    # Caches of previous days are no longer needed by refs that can restore today's cache
+    - name: Delete outdated trivy caches
+      if: always() && steps.cache-trivy-key.outputs.present != 'true'
+      continue-on-error: true # cleaning up is optional
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+      run: |
+        bash "${GITHUB_ACTION_PATH}/scripts/evict-stale-caches.sh" "${{ runner.os }}-trivy-db-" "${{ runner.os }}-trivy-db-${{ steps.cache-trivy-key.outputs.date }}"
 
     #
     # Report on unit tests and critical vulnerabilities
@@ -525,7 +618,7 @@ runs:
 
     # https://github.com/marketplace/actions/junit-report-action
     - name: Publish Test Report
-      uses: mikepenz/action-junit-report@a9170d5795813c01ab4901ffb045b52bab4ab09d # v6.5.0
+      uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
       if: ${{ always() && env.FAIL_FOR_EFFECTIVE != '' && inputs.create-test-report == 'true' }} # always run even if the previous step fails
       with:
         report_paths: "${{ inputs.junit-test-output != '' && inputs.junit-test-output || 'trivy.xml' }}*"

@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Determine app token for release
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app-token
         with:
           app-id: ${{ secrets.WE_RELEASE_GITHUB_APP_ID }}
@@ -42,6 +42,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.app-token.outputs.token }}
+          # full history is required for semantic-release, a shallow clone can cause
+          # pushing the release notes ref to fail with "missing necessary objects"
+          fetch-depth: 0
           # Note: special permissions for push to protected branch required
           # Credentials required for semantic-release-github-actions-tags
           # persist-credentials: false
@@ -80,13 +83,13 @@ jobs:
           EOF
 
       - name: Install NodeJs
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24 # semantic-release 25 requires NodeJs 22 or 24
 
       - name: Release
         id: release
-        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         env:
           # Permissions needed
           #   contents: write
